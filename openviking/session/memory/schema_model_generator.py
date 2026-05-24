@@ -11,7 +11,7 @@ import re
 from typing import Annotated, Any, Dict, List, Optional, Tuple, Type, Union
 
 import jinja2
-from pydantic import BaseModel, Field, WithJsonSchema, create_model
+from pydantic import BaseModel, Field, WithJsonSchema, create_model, model_validator
 from pydantic.config import ConfigDict
 
 from openviking.session.memory.dataclass import FaultTolerantBaseModel, MemoryTypeSchema, WikiLink
@@ -21,6 +21,31 @@ from openviking.session.memory.merge_op.base import FieldType, get_python_type_f
 from openviking_cli.utils import get_logger
 
 logger = get_logger(__name__)
+
+
+class _FlatDataItemBase(BaseModel):
+    """Base for all dynamically-created flat-data item models (extra fields ignored)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+
+class _SkillsItemNormalizer(_FlatDataItemBase):
+    """Base for flat-data models that accept 'name' as an alias for 'skill_name'.
+
+    LLMs occasionally emit ``{"name": "...", ...}`` instead of the expected
+    ``{"skill_name": "...", ...}``.  This validator promotes ``name`` →
+    ``skill_name`` before field validation so the required field is satisfied.
+    The rewrite is intentionally scoped to this base class — only memory types
+    whose flat-data model inherits from it gain the behaviour.
+    """
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_name_to_skill_name(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "skill_name" not in data and "name" in data:
+            data = dict(data)
+            data["skill_name"] = data["name"]
+        return data
 
 
 def to_pascal_case(s: str) -> str:
@@ -138,10 +163,20 @@ class SchemaModelGenerator:
                     Optional[union_type],
                     Field(None, description=desc),
                 )
-        # Create the model
+        # Use a normalizing base for memory types whose primary key is skill_name
+        # (currently only "skills") so that LLM output using "name" is accepted.
+        needs_skill_name_normalization = any(
+            f.name == "skill_name" and f.merge_op == MergeOp.IMMUTABLE
+            for f in memory_type.fields
+        )
+        base_cls: Type[BaseModel] = (
+            _SkillsItemNormalizer if needs_skill_name_normalization else _FlatDataItemBase
+        )
+
+        # Create the model — always use __base__ (Pydantic v2 forbids combining __base__ + __config__)
         model = create_model(
             model_name,
-            __config__=ConfigDict(extra="ignore"),
+            __base__=base_cls,
             **field_definitions,
         )
 
