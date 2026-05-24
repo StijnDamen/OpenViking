@@ -382,8 +382,16 @@ The final output of the model must strictly follow the JSON Schema format shown 
             if not uri_str:
                 continue
             old_content = self.context_provider.read_file_contents.get(uri_str)
-            if old_content:
+            if old_content is None and hasattr(self.context_provider, "read_file"):
+                try:
+                    await self.context_provider.read_file(uri_str)
+                except Exception as e:
+                    tracer.error(f"delete_uris: failed to read {uri_str!r}", e)
+                old_content = self.context_provider.read_file_contents.get(uri_str)
+            if old_content is not None:
                 delete_file_contents.append(old_content)
+            else:
+                tracer.info(f"delete_uris: target not found or unreadable, skipping: {uri_str!r}")
 
         raw_links = getattr(operations, "links", None) or []
         resolved = ResolvedOperations(
